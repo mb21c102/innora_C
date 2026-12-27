@@ -1,0 +1,14 @@
+node_modules/
+.env
+.env.*
+!.env.example
+.dev.vars
+.dev.vars.*
+.wrangler/
+*.pem
+*.key
+*.pfx
+*.p12
+credentials*.json
+secrets*
+*.log
