@@ -1,8 +1,382 @@
 <!doctype html>
-<html lang='zh-Hant'>
-<meta charset='utf-8'>
-<meta name='viewport' content='width=device-width, initial-scale=1'>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
 <title>innora_C</title>
-<h1>innora_C</h1>
-<p>Test page</p>
+<style>
+  :root { --frame: 4px; --gap: clamp(10px, 2.5vmin, 24px); }
+  html, body { height: 100%; margin: 0; overflow: hidden; background: #dfe7ea; }
+  #box {
+    position: fixed; inset: var(--gap);
+    border: var(--frame) solid #17323a;
+    background: #f7fafb;
+  }
+  canvas { display: block; position: absolute; inset: 0; width: 100%; height: 100%; }
+  #spoken { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+</style>
+</head>
+<body>
+<div id="box"><canvas id="stage" role="img" aria-label="方框裡有許多大小不同的小球，會互相碰撞並反彈"></canvas></div>
+
+<div id="spoken" aria-live="polite"></div>
+
+<script>
+// ===== 你的資料：每點一顆球，依序冒出一項 =====
+// 改右邊引號裡的字，中文裡的空格就是換行的地方。要增加項目，就再加一行；不要的整行刪掉。
+const FACTS = [
+  ['姓名', '江欣容'],
+  ['就讀學校', '南台科技大學 創新產品設計系 碩士班'],
+  ['年齡', '25歲'],
+  ['興趣', '繪畫'],
+  ['專長', 'UIUX設計、 平面設計、 工業設計'],
+  ['經驗', '課程助理、 國科會&教育部 計畫約聘助理'],
+];
+
+// ===== 可以自己調整的設定 =====
+const CONFIG = {
+  colors: ['#e4472b', '#f4b400', '#12857f', '#17323a', '#f093a5', '#3f7fd6'],
+  minRadius: 8,       // 最小的球（半徑，像素）
+  maxRadius: 52,      // 最大的球（小螢幕會自動縮小）
+  fill: 0.24,         // 球占方框面積的比例，越大越擠
+  maxBalls: 140,      // 一開始的球數上限
+  maxPieces: 260,     // 分裂後的球數上限，到了就不再分裂
+  speed: 150,         // 平常的移動速度（像素／秒）
+  wobble: 0.34,       // 外形不規則的程度，0 是正圓
+  wobbleSpeed: 2.8,    // 外形變動的快慢
+  canThrow: true      // 可以抓球、丟球。改成 false 就只能點擊
+};
+// ==============================
+
+const box = document.getElementById('box');
+const canvas = document.getElementById('stage');
+const ctx = canvas.getContext('2d');
+const MAX_SPEED = 2000;
+const calm = matchMedia('(prefers-reduced-motion: reduce)');
+
+let W = 0, H = 0, balls = [], held = null, pressed = null, rings = [], time = 0;
+const pointer = { id: null, x: 0, y: 0, startX: 0, startY: 0, grabX: 0, grabY: 0, moved: false };
+const INK = '#17323a';
+const FONT = '"Noto Sans TC", "PingFang TC", "Microsoft JhengHei", sans-serif';
+
+function clamp(v, lo, hi) { return Math.max(lo, Math.min(hi, v)); }
+
+// ===== 細胞般的外形：幾個波疊在圓周上，各自慢慢轉動 =====
+function cell() {
+  const waves = [[2, 0.42], [3, 0.33], [4, 0.15], [5, 0.1]].map(([k, size]) => ({
+    k, size, phase: Math.random() * Math.PI * 2,
+    turn: (0.7 + Math.random() * 0.9) * (Math.random() < 0.5 ? -1 : 1)
+  }));
+  return { waves, hit: 0, soft: 0 };   // hit、soft：被撞到之後會晃得比較大，再慢慢平復
+}
+function wobbleOf(b) { return CONFIG.wobble * (b.fact ? 0.25 : 1) * (1 + 0.5 * b.soft); }
+
+// 從中心往某個方向到邊緣的距離
+function edge(b, angle) {
+  let sum = 0;
+  for (const w of b.waves) sum += w.size * Math.sin(w.k * angle + w.phase + w.turn * time);
+  return b.r * (1 + wobbleOf(b) * sum);
+}
+// 往某個方向最突出的距離，碰撞時用這個，看起來才會剛好貼到
+function reachOf(b, angle) {
+  let far = 0;
+  for (let i = -4; i <= 4; i++) far = Math.max(far, edge(b, angle + i * 0.2) * Math.cos(i * 0.2));
+  return far;
+}
+function widest(b) { return b.r * (1 + wobbleOf(b)); }
+
+function outline(b, inset = 0) {
+  const n = Math.round(clamp(b.r, 16, 56));
+  const pt = i => {
+    const a = i / n * Math.PI * 2, d = Math.max(0, edge(b, a) - inset);
+    return [b.x + Math.cos(a) * d, b.y + Math.sin(a) * d];
+  };
+  ctx.beginPath();
+  let p = pt(0), q = pt(1);
+  ctx.moveTo((p[0] + q[0]) / 2, (p[1] + q[1]) / 2);
+  for (let i = 1; i <= n; i++) {
+    p = q; q = pt(i + 1);
+    ctx.quadraticCurveTo(p[0], p[1], (p[0] + q[0]) / 2, (p[1] + q[1]) / 2);
+  }
+  ctx.closePath();
+}
+
+function makeBall() {
+  const max = Math.max(CONFIG.minRadius, Math.min(CONFIG.maxRadius, Math.min(W, H) * 0.12));
+  // 小球多、大球少
+  const r = CONFIG.minRadius + (max - CONFIG.minRadius) * Math.random() ** 2.2;
+  let x, y;
+  for (let i = 0; i < 80; i++) {
+    x = r + Math.random() * Math.max(0, W - 2 * r);
+    y = r + Math.random() * Math.max(0, H - 2 * r);
+    if (balls.every(b => Math.hypot(b.x - x, b.y - y) > b.r + r)) break;
+  }
+  const a = Math.random() * Math.PI * 2;
+  const s = CONFIG.speed * (0.5 + Math.random());
+  const color = CONFIG.colors[Math.floor(Math.random() * CONFIG.colors.length)];
+  return { x, y, r, m: r * r, vx: Math.cos(a) * s, vy: Math.sin(a) * s, color, ...cell() };
+}
+
+// 依照視窗大小重設方框，並增減球數
+function resize() {
+  W = box.clientWidth;
+  H = box.clientHeight;
+  const dpr = Math.min(window.devicePixelRatio || 1, 2);
+  canvas.width = Math.round(W * dpr);
+  canvas.height = Math.round(H * dpr);
+  ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+  const target = W * H * CONFIG.fill;
+  const area = () => balls.reduce((sum, b) => sum + (b.fact ? 0 : Math.PI * b.r * b.r), 0);
+  while (area() > target * 1.15) {
+    const i = balls.findLastIndex(b => !b.fact);
+    if (i < 1) break;
+    const [gone] = balls.splice(i, 1);
+    if (gone === pressed) release();
+  }
+  for (const b of balls) if (b.fact) { b.text = layout(b.fact); b.r = b.text.r; b.m = b.r * b.r; }
+  while (balls.length < CONFIG.maxBalls && area() < target * 0.95) balls.push(makeBall());
+  balls.forEach(hitWalls);
+  draw();
+}
+
+function hitWalls(b) {
+  const far = widest(b);
+  let d;
+  if (b.x < far && b.x < (d = reachOf(b, Math.PI))) { b.x = d; b.vx = Math.abs(b.vx); }
+  else if (b.x > W - far && b.x > W - (d = reachOf(b, 0))) { b.x = W - d; b.vx = -Math.abs(b.vx); }
+  if (b.y < far && b.y < (d = reachOf(b, -Math.PI / 2))) { b.y = d; b.vy = Math.abs(b.vy); }
+  else if (b.y > H - far && b.y > H - (d = reachOf(b, Math.PI / 2))) { b.y = H - d; b.vy = -Math.abs(b.vy); }
+}
+
+// 兩顆球的完全彈性碰撞：重量依面積計算，大球比較撞不動
+function collide(a, b) {
+  let dx = b.x - a.x, dy = b.y - a.y;
+  let d2 = dx * dx + dy * dy;
+  const far = (a.r + b.r) * (1 + CONFIG.wobble * 1.5);
+  if (d2 >= far * far) return;
+  const angle = Math.atan2(dy, dx);
+  const reach = reachOf(a, angle) + reachOf(b, angle + Math.PI);
+  if (d2 >= reach * reach) return;
+  if (d2 === 0) { dx = 0.01; d2 = 0.0001; }
+  const d = Math.sqrt(d2), nx = dx / d, ny = dy / d;
+  const ia = a === held ? 0 : 1 / a.m;
+  const ib = b === held ? 0 : 1 / b.m;
+  const push = (reach - d) / (ia + ib);
+  a.x -= nx * push * ia; a.y -= ny * push * ia;
+  b.x += nx * push * ib; b.y += ny * push * ib;
+  const vn = (b.vx - a.vx) * nx + (b.vy - a.vy) * ny;
+  if (vn >= 0) return;
+  const shock = Math.min(1, -vn / 500);
+  a.hit = Math.max(a.hit, shock); b.hit = Math.max(b.hit, shock);
+  const j = -2 * vn / (ia + ib);
+  a.vx -= nx * j * ia; a.vy -= ny * j * ia;
+  b.vx += nx * j * ib; b.vy += ny * j * ib;
+}
+
+function limitSpeed(b) {
+  const s = Math.hypot(b.vx, b.vy);
+  if (s > MAX_SPEED) { b.vx *= MAX_SPEED / s; b.vy *= MAX_SPEED / s; }
+}
+
+function step(dt) {
+  if (held) {
+    held.vx = (clamp(pointer.x - pointer.grabX, held.r, W - held.r) - held.x) * 25;
+    held.vy = (clamp(pointer.y - pointer.grabY, held.r, H - held.r) - held.y) * 25;
+  }
+  for (const b of balls) {
+    limitSpeed(b);
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+  }
+  for (let i = 0; i < balls.length; i++)
+    for (let j = i + 1; j < balls.length; j++) collide(balls[i], balls[j]);
+  balls.forEach(hitWalls);
+}
+
+// 丟球後整體變快或變慢時，慢慢回到平常的速度
+function settle(dt) {
+  time += dt * CONFIG.wobbleSpeed * (calm.matches ? 0.35 : 1);
+  for (const b of balls) {
+    b.soft += (b.hit - b.soft) * (1 - Math.exp(-dt * 12));
+    b.hit *= Math.exp(-dt * 2);
+  }
+  let energy = 0, mass = 0;
+  const free = balls.filter(b => b !== held && !b.fact);
+  for (const b of balls) if (b.fact) {
+    // 資料球：從小長到大，並且慢慢飄，字才看得清楚
+    b.r += (b.text.r - b.r) * (1 - Math.exp(-dt * 9));
+    b.m = b.r * b.r;
+    if (b !== held && Math.hypot(b.vx, b.vy) > 35) { b.vx *= Math.exp(-dt * 3); b.vy *= Math.exp(-dt * 3); }
+  }
+  for (const b of free) { energy += b.m * (b.vx ** 2 + b.vy ** 2); mass += b.m; }
+  if (!energy) return;
+  const goal = CONFIG.speed * (calm.matches ? 0.35 : 1);
+  const k = 1 + (goal / Math.sqrt(energy / mass) - 1) * Math.min(1, dt * 0.6);
+  for (const b of free) { b.vx *= k; b.vy *= k; }
+  for (const ring of rings) ring.age += dt;
+  rings = rings.filter(ring => ring.age < 0.4);
+}
+
+function draw() {
+  ctx.clearRect(0, 0, W, H);
+  for (const b of balls) {
+    outline(b);
+    ctx.fillStyle = b.color;
+    ctx.fill();
+    if (b.fact) drawFact(b);
+  }
+  for (const ring of rings) {
+    const t = ring.age / 0.4;
+    ctx.globalAlpha = 1 - t;
+    ctx.beginPath();
+    ctx.arc(ring.x, ring.y, ring.r * (1 + t), 0, Math.PI * 2);
+    ctx.lineWidth = 5 * (1 - t) + 1;
+    ctx.strokeStyle = ring.color;
+    ctx.stroke();
+    ctx.globalAlpha = 1;
+  }
+}
+
+function drawFact(b) {
+  const { size, lines } = b.text;
+  ctx.save();
+  outline(b, 2);
+  ctx.lineWidth = 4;
+  ctx.strokeStyle = INK;
+  ctx.stroke();
+  ctx.translate(b.x, b.y);
+  ctx.scale(b.r / b.text.r, b.r / b.text.r);
+  ctx.fillStyle = INK;
+  ctx.textAlign = 'center';
+  ctx.textBaseline = 'middle';
+  const top = -(size * 1.1 + lines.length * size * 1.3) / 2;
+  ctx.font = `400 ${Math.max(12, size * 0.7)}px ${FONT}`;
+  ctx.fillText(b.fact[0], 0, top + size * 0.5);
+  ctx.font = `700 ${size}px ${FONT}`;
+  lines.forEach((line, i) => ctx.fillText(line, 0, top + size * (1.1 + 1.3 * (i + 0.5))));
+  ctx.restore();
+}
+
+// 算出文字怎麼換行，資料球才會最小又裝得下
+function layout(fact) {
+  const words = fact[1].match(/[\w.@+-]+|\s+|./gu) || [''];
+  // 中文裡有空格時，就在空格處換行，校名和系名才不會被切斷
+  const parts = /\p{Script=Han}/u.test(fact[1]) && /\S\s+\S/.test(fact[1]) ? fact[1].trim().split(/\s+/) : null;
+  let size = clamp(Math.min(W, H) * 0.035, 15, 26);
+  const fit = () => {
+    let best = null;
+    ctx.font = `400 ${Math.max(12, size * 0.7)}px ${FONT}`;
+    const labelWidth = ctx.measureText(fact[0]).width;
+    ctx.font = `700 ${size}px ${FONT}`;
+    const width = t => ctx.measureText(t).width;
+    for (let n = 1; n <= 5; n++) {
+      const limit = n === 1 ? Infinity : width(fact[1]) / n + size * 0.6;
+      const lines = parts || [''];
+      if (!parts) for (const w of words) {
+        if (lines.at(-1) && width(lines.at(-1) + w) > limit) lines.push(w.trimStart());
+        else lines[lines.length - 1] += w;
+      }
+      const wide = Math.max(labelWidth, ...lines.map(width));
+      const r = Math.hypot(wide / 2, size * (1.1 + 1.3 * lines.length) / 2) + size * 0.45;
+      if (!best || r < best.r) best = { r, lines, size };
+    }
+    return best;
+  };
+  let result = fit();
+  const most = Math.min(W, H) * 0.24;
+  if (result.r > most) { size *= most / result.r; result = fit(); }
+  return result;
+}
+
+// ===== 點擊：球分裂，並冒出下一項還沒出現的資料 =====
+function tap(ball) {
+  const { x, y, r, color } = ball;
+  if (!calm.matches) rings.push({ x, y, r, color: ball.fact ? INK : color, age: 0 });
+
+  // 點資料球會把它收起來，之後再點別的球又會冒出來
+  if (ball.fact) { balls.splice(balls.indexOf(ball), 1); return; }
+
+  const n = r > 34 ? 4 : r > 18 ? 3 : 2;
+  const small = r / Math.sqrt(n);        // 總面積不變
+  if (small >= 5 && balls.length + n <= CONFIG.maxPieces) {
+    balls.splice(balls.indexOf(ball), 1);
+    const turn = Math.random() * Math.PI * 2, far = small / Math.sin(Math.PI / n);
+    for (let i = 0; i < n; i++) {
+      const a = turn + i * Math.PI * 2 / n, cx = Math.cos(a), cy = Math.sin(a);
+      balls.push({ x: x + cx * far, y: y + cy * far, r: small, m: small * small, color,
+        vx: ball.vx * 0.5 + cx * 320, vy: ball.vy * 0.5 + cy * 320, ...cell(), hit: 1 });
+    }
+  }
+
+  const fact = FACTS.find(f => !balls.some(b => b.fact === f));
+  if (!fact) return;
+  const start = Math.max(3, r * 0.3);
+  balls.push({ x, y, r: start, m: start * start, vx: 0, vy: 0, color: '#ffffff', fact, text: layout(fact), ...cell() });
+  document.getElementById('spoken').textContent = fact.join('：');
+}
+
+let last = 0;
+function frame(now) {
+  const dt = Math.min((now - last) / 1000, 1 / 30);
+  last = now;
+  for (let i = 0; i < 4; i++) step(dt / 4);
+  settle(dt);
+  draw();
+  requestAnimationFrame(frame);
+}
+
+// ===== 滑鼠與觸控：點一下是分裂，拖曳是抓起來丟 =====
+function track(e) {
+  const rect = canvas.getBoundingClientRect();
+  pointer.x = e.clientX - rect.left;
+  pointer.y = e.clientY - rect.top;
+}
+function ballAt(x, y, slack) {
+  let best = null, bestGap = slack;
+  for (const b of balls) {
+    const gap = Math.hypot(b.x - x, b.y - y) - b.r;
+    if (gap < bestGap) { best = b; bestGap = gap; }
+  }
+  return best;
+}
+function release() {
+  held = pressed = null;
+  pointer.id = null;
+  canvas.style.cursor = '';
+}
+canvas.style.touchAction = 'none';
+canvas.addEventListener('pointerdown', e => {
+  if (pressed || e.button !== 0) return;
+  track(e);
+  pressed = ballAt(pointer.x, pointer.y, e.pointerType === 'touch' ? 24 : 10);
+  if (!pressed) return;
+  Object.assign(pointer, { id: e.pointerId, startX: pointer.x, startY: pointer.y, moved: false,
+    grabX: pointer.x - pressed.x, grabY: pointer.y - pressed.y });
+  canvas.setPointerCapture(e.pointerId);
+  if (CONFIG.canThrow) held = pressed;
+});
+canvas.addEventListener('pointermove', e => {
+  if (pressed && e.pointerId !== pointer.id) return;
+  track(e);
+  if (!pressed) { canvas.style.cursor = ballAt(pointer.x, pointer.y, 10) ? 'pointer' : ''; return; }
+  if (Math.hypot(pointer.x - pointer.startX, pointer.y - pointer.startY) > 8) {
+    pointer.moved = true;
+    if (held) canvas.style.cursor = 'grabbing';
+  }
+});
+canvas.addEventListener('pointerup', e => {
+  if (e.pointerId !== pointer.id) return;
+  const ball = pressed, tapped = !pointer.moved;
+  release();
+  if (ball && tapped) tap(ball);
+});
+for (const type of ['pointercancel', 'lostpointercapture'])
+  canvas.addEventListener(type, e => { if (e.pointerId === pointer.id) release(); });
+
+new ResizeObserver(resize).observe(box);
+resize();
+requestAnimationFrame(now => { last = now; frame(now); });
+</script>
+</body>
 </html>
